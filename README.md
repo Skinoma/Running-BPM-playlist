@@ -2,7 +2,7 @@
 
 Build an Apple Music running playlist from your own library, keeping only the tracks whose tempo matches your target running cadence (steps per minute).
 
-Tempo data provided by [Deezer](https://www.deezer.com) and [GetSongBPM](https://getsongbpm.com).
+Tempo data provided by [Deezer](https://www.deezer.com) and [ReccoBeats](https://reccobeats.com). No API key needed.
 
 ## How it works
 
@@ -14,16 +14,18 @@ Three files, kept together (e.g. in an iCloud Drive folder *Running BPM*):
 | `bpm_db.json` | Tempo database, reused across runs |
 | `playlist.csv` | `Name;Artist` of the tracks matching your cadence range, imported back with a Shortcut |
 
-1. **Export** the library from the iPhone → `library.csv`.
-2. **Update**: the script looks up the tempo of the tracks not yet in `bpm_db.json` (Deezer public API, optionally GetSongBPM) and writes `playlist.csv` for the cadence range. Half-tempo tracks (e.g. 82–88 BPM for 165–175 SPM, one step per beat at double time) are included by default.
-3. **Import** `playlist.csv` into an Apple Music playlist with a second Shortcut.
+For every track not yet in the database:
+1. **Deezer** search matches the track (title + artist) and returns its **ISRC** — and a tempo for part of the catalogue.
+2. **ReccoBeats** returns Spotify-style audio features, including the tempo, for these ISRCs (in batches).
+3. ReccoBeats' tempo is used first, Deezer's as a fallback.
 
-Only new tracks (or tracks no source has been asked about yet) are queried, so after the first run an update takes seconds. Changing the cadence range never calls an API.
+Then `playlist.csv` is written for the cadence range. Half-tempo tracks (e.g. 82–88 BPM for 165–175 SPM, one step per beat at double time) are included by default.
+
+Deezer requests run in parallel just under its quota (50 requests / 5 s): a first run on ~1,000 tracks takes a few minutes; later runs only process new tracks. Changing the cadence range never calls an API.
 
 ## Requirements
 
-- Python 3.8+ (standard library only)
-- Optional: a free GetSongBPM API key: <https://getsongbpm.com/api> (a backlink to getsongbpm.com is required — this README is it)
+Python 3.8+ (standard library only).
 
 ## Usage
 
@@ -33,21 +35,24 @@ Run from the folder containing `library.csv` and `bpm_db.json`:
 # Usual command: update the database and write playlist.csv for 165–175 SPM
 python3 bpm_filter.py update
 
-# Another cadence range, without half-tempo tracks
-python3 bpm_filter.py update --min 170 --max 180 --no-half
+# Another cadence range, without half-tempo tracks, listing the selected tracks
+python3 bpm_filter.py update --min 170 --max 180 --no-half -v
 
-# Also ask GetSongBPM for the tracks Deezer has no tempo for
-# (API key from the environment — never hardcode it)
-export GETSONGBPM_KEY=your_key        # or: cp .env.example .env and source it
-python3 bpm_filter.py update --source both
-
-# Ask the sources again for tracks that had no tempo
+# Ask the sources again for tracks that have no tempo yet
 python3 bpm_filter.py update --retry-missing
+
+# Readable view of the whole library with both tempos and ISRCs
+python3 bpm_filter.py lookup --csv view.csv
 ```
 
-Lower-level commands: `lookup` (database only, `--csv view.csv` for a readable view) and `filter` (playlist only, `--library library.csv` to keep only tracks still in the library). See `python3 bpm_filter.py <command> --help`.
+Lower-level commands: `lookup` (database only) and `filter` (playlist only, `--library library.csv` to keep only tracks still in the library). See `python3 bpm_filter.py <command> --help`.
 
-Rate limits are respected automatically: Deezer allows about 50 requests per 5 s (the script pauses and retries on quota errors); GetSongBPM allows 3000 requests/hour (1.3 s between tracks by default, see `--delay`).
+## Using it with an AI assistant
+
+You don't need to run Python yourself: give this repository to an AI assistant that can run code, along with your `library.csv` (and `bpm_db.json` from a previous run), and ask for a running playlist at your cadence.
+
+- [`AGENTS.md`](AGENTS.md) describes the workflow for any assistant (ChatGPT, Codex, Cursor, …).
+- Claude picks it up automatically through [`CLAUDE.md`](CLAUDE.md) and the skill in [`.claude/skills/running-bpm-playlist`](.claude/skills/running-bpm-playlist/SKILL.md).
 
 ## iOS Shortcuts
 
@@ -71,8 +76,8 @@ Create (or empty) a playlist such as *Running* in the Music app first, then:
 
 ## Limitations
 
-Tempos come from databases, not from audio analysis: some tracks won't be found (Deezer has no tempo for part of its catalogue), and some values may be off by a few BPM or confuse half/double tempo.
+Tempos come from databases, not from your audio files: a few tracks won't be matched, and tempo detection sometimes reports half or double the musical tempo (e.g. 85 instead of 170) — which the half-tempo option accounts for.
 
 ## Privacy
 
-Your library export, playlist (`*.csv`), tempo database (`bpm_db.json`) and `.env` are git-ignored. No API key or personal data is stored in this repository.
+Your library export, playlist (`*.csv`) and tempo database (`bpm_db.json`) are git-ignored. No personal data is stored in this repository.
