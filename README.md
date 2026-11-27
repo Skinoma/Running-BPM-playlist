@@ -1,3 +1,60 @@
 # Running-BPM-playlist
 
-BPM data obtained from GetSongBPM.com
+Build an Apple Music running playlist from your own library, keeping only the tracks whose tempo matches your target running cadence (steps per minute).
+
+Tempo data provided by [GetSongBPM](https://getsongbpm.com).
+
+## How it works
+
+1. **Export** your Apple Music library from the iPhone with a Shortcut (`Name;Artist;Album;Duration`, one track per line).
+2. **Look up** the tempo of every track with the GetSongBPM API → `bibliotheque_bpm.csv`.
+3. **Filter** on a cadence range (e.g. 165–175 SPM). Half-tempo tracks (e.g. 82–88 BPM, one step per beat at double time) are included by default → `reserve.csv`.
+4. **Import** `reserve.csv` into an Apple Music playlist with a second Shortcut (or a service such as TuneMyMusic).
+
+Once `bibliotheque_bpm.csv` exists, you can re-filter on any other cadence range without calling the API again.
+
+## Requirements
+
+- Python 3.8+ (standard library only)
+- A free GetSongBPM API key: <https://getsongbpm.com/api> (a backlink to getsongbpm.com is required — this README is it)
+
+## Usage
+
+```bash
+# API key from the environment — never hardcode it
+export GETSONGBPM_KEY=your_key        # or: cp .env.example .env and source it
+
+# 1. Look up tempos (resumable thanks to bpm_cache.json)
+python3 bpm_filter.py lookup bibliotheque.csv
+
+# 2. Keep tracks for a 165–175 steps/min cadence
+python3 bpm_filter.py filter bibliotheque_bpm.csv --min 165 --max 175
+
+# Without half-tempo tracks
+python3 bpm_filter.py filter bibliotheque_bpm.csv --min 165 --max 175 --no-half
+```
+
+The API allows 3000 requests/hour; the script waits 1.3 s between requests by default (`--delay`).
+
+## iOS Shortcuts
+
+### Export the library → `bibliotheque.csv`
+1. **Find Music** (optional Genre filter, no limit)
+2. **Repeat with Each** → **Text**: `[Name];[Artist];[Album];[Duration]` (properties of *Repeat Item*)
+3. **Combine Text** with *New Lines*
+4. **Save File** → iCloud Drive, `bibliotheque.csv`
+
+### Import `reserve.csv` into a playlist
+Create an empty playlist (e.g. *Réserve Course*) first, then:
+1. **Get File** `reserve.csv` → **Split Text** by *New Lines*
+2. **Repeat with Each** → **Split Text** by `;` → **Get Item from List** 1 (name) and 2 (artist)
+3. **Find Music** where *Name is* [name] and *Artist contains* [artist], limit 1
+4. **Add to Playlist**
+
+## Limitations
+
+Tempos come from a database, not from audio analysis: some tracks won't be found, and some values may be off by a few BPM or confuse half/double tempo.
+
+## Privacy
+
+Your library exports, results (`*.csv`), cache and `.env` are git-ignored. No API key or personal data is stored in this repository.

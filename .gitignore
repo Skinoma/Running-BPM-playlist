@@ -1,0 +1,11 @@
+# Personal data and secrets — never commit
+*.csv
+bpm_cache.json
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
