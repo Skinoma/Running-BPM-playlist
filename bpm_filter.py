@@ -3,19 +3,21 @@
 Filter an Apple Music library by tempo (BPM) to build a running playlist.
 
 Two modes:
-  lookup : query the GetSongBPM API for every track of the iPhone export
-           and write bibliotheque_bpm.csv (whole library + tempo).
+  lookup : find the tempo of every track of the iPhone export (Deezer public
+           API by default, optionally GetSongBPM) and write
+           bibliotheque_bpm.csv (whole library + tempo).
   filter : filter bibliotheque_bpm.csv on a cadence range (steps per minute)
            and write reserve.csv (tracks to import into the playlist).
 
-The API key is never hardcoded: pass it with --key or the GETSONGBPM_KEY
-environment variable.
+The GetSongBPM key is never hardcoded: pass it with --key or the
+GETSONGBPM_KEY environment variable. Deezer needs no key.
 
 Examples:
-  GETSONGBPM_KEY=xxxx python3 bpm_filter.py lookup bibliotheque.csv
+  python3 bpm_filter.py lookup bibliotheque.csv                      # Deezer
+  GETSONGBPM_KEY=xxxx python3 bpm_filter.py lookup bibliotheque.csv --source both
   python3 bpm_filter.py filter bibliotheque_bpm.csv --min 165 --max 175
 
-Tempo data: GetSongBPM (https://getsongbpm.com).
+Tempo data: Deezer (https://www.deezer.com) and GetSongBPM (https://getsongbpm.com).
 """
 import argparse
 import csv
@@ -91,22 +93,27 @@ def api_search(key, title, artist, retries=4):
     return None
 
 
+def match_score(cand_title, cand_artist, title, artist):
+    """2 points for an artist match, up to 2 for a title match."""
+    na, nt = norm(main_artist(artist)), norm(clean_title(title))
+    ca, ct = norm(cand_artist), norm(clean_title(cand_title))
+    score = 0
+    if na and ca and (na == ca or na in ca or ca in na):
+        score += 2
+    if nt and nt == ct:
+        score += 2
+    elif nt and ct and (nt in ct or ct in nt):
+        score += 1
+    return score
+
+
 def best_match(data, title, artist):
-    """Pick the result whose artist and title match best."""
+    """GetSongBPM: pick the result whose artist and title match best."""
     if not data or not isinstance(data.get("search"), list):
         return None
-    na, nt = norm(main_artist(artist)), norm(clean_title(title))
     best, best_score = None, -1
     for item in data["search"]:
-        it_artist = norm((item.get("artist") or {}).get("name", ""))
-        it_title = norm(item.get("title", ""))
-        score = 0
-        if na and (na == it_artist or na in it_artist or it_artist in na):
-            score += 2
-        if nt and nt == it_title:
-            score += 2
-        elif nt and (nt in it_title or it_title in nt):
-            score += 1
+        score = match_score(item.get("title", ""), (item.get("artist") or {}).get("name", ""), title, artist)
         if score > best_score:
             best, best_score = item, score
     # require at least an artist match to avoid homonyms
@@ -116,45 +123,115 @@ def best_match(data, title, artist):
         tempo = float(best.get("tempo"))
     except (TypeError, ValueError):
         return None
+    if tempo <= 0:
+        return None
     return {"tempo": tempo, "matched_title": best.get("title", ""),
-            "matched_artist": (best.get("artist") or {}).get("name", "")}
+            "matched_artist": (best.get("artist") or {}).get("name", ""), "source": "getsongbpm"}
+
+
+def getsongbpm_lookup(key, title, artist, delay):
+    res = best_match(api_search(key, title, main_artist(artist)), title, artist)
+    if res is None and clean_title(title) != title:
+        time.sleep(delay)
+        res = best_match(api_search(key, clean_title(title), main_artist(artist)), title, artist)
+    return res
+
+
+# ---------- Deezer (public API, no key; quota ~50 requests / 5 s) ----------
+DEEZER_URL = "https://api.deezer.com"
+
+
+def deezer_get(path, params=None, retries=5):
+    url = DEEZER_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"User-Agent": "running-bpm-playlist/1.0"})
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            time.sleep(2 ** attempt)
+            continue
+        err = data.get("error") if isinstance(data, dict) else None
+        if err:
+            if err.get("code") == 4:  # quota exceeded
+                time.sleep(5)
+                continue
+            return None
+        return data
+    return None
+
+
+def deezer_lookup(title, artist):
+    artist_main, title_clean = main_artist(artist), clean_title(title)
+    queries = [f'artist:"{artist_main}" track:"{title_clean}"', f"{artist_main} {title_clean}"]
+    for q in queries:
+        data = deezer_get("/search", {"q": q, "limit": 10})
+        candidates = (data or {}).get("data") or []
+        scored = sorted(((match_score(c.get("title", ""), (c.get("artist") or {}).get("name", ""), title, artist), c)
+                         for c in candidates), key=lambda x: -x[0])
+        for score, cand in scored[:3]:
+            if score < 3:  # artist + at least a partial title match
+                break
+            track = deezer_get(f"/track/{cand['id']}")
+            bpm = (track or {}).get("bpm") or 0
+            if bpm and bpm > 0:
+                return {"tempo": float(bpm), "matched_title": cand.get("title", ""),
+                        "matched_artist": (cand.get("artist") or {}).get("name", ""), "source": "deezer"}
+        if scored and scored[0][0] >= 3:
+            return None  # found the track but Deezer has no tempo for it
+    return None
 
 
 # ---------- commands ----------
+def resolved(entry):
+    """First non-empty result in the cache entry (Deezer first, then GetSongBPM)."""
+    for src in ("deezer", "getsongbpm"):
+        if (entry or {}).get(src):
+            return entry[src]
+    return None
+
+
 def cmd_lookup(args):
     tracks = read_export(args.input)
+    sources = ["deezer", "getsongbpm"] if args.source == "both" else [args.source]
+    if "getsongbpm" in sources and not args.key:
+        sys.exit("Missing GetSongBPM API key (--key or GETSONGBPM_KEY environment variable).")
     cache = {}
     if os.path.exists(args.cache):
         with open(args.cache, encoding="utf-8") as f:
             cache = json.load(f)
-    todo = [t for t in tracks if f"{t['name']}|{t['artist']}" not in cache]
-    print(f"{len(tracks)} tracks, {len(tracks) - len(todo)} cached, {len(todo)} to query.")
 
-    for i, t in enumerate(todo, 1):
-        k = f"{t['name']}|{t['artist']}"
-        res = best_match(api_search(args.key, t["name"], main_artist(t["artist"])), t["name"], t["artist"])
-        if res is None and clean_title(t["name"]) != t["name"]:
-            time.sleep(args.delay)
-            res = best_match(api_search(args.key, clean_title(t["name"]), main_artist(t["artist"])),
-                             t["name"], t["artist"])
-        cache[k] = res
-        if i % 25 == 0 or i == len(todo):
-            with open(args.cache, "w", encoding="utf-8") as f:
-                json.dump(cache, f, ensure_ascii=False)
-            print(f"  {i}/{len(todo)}")
-        time.sleep(args.delay)
+    for src in sources:
+        # query a source only for tracks without a tempo yet and never asked to this source
+        todo = [t for t in tracks
+                if resolved(cache.get(f"{t['name']}|{t['artist']}")) is None
+                and src not in (cache.get(f"{t['name']}|{t['artist']}") or {})]
+        print(f"[{src}] {len(todo)} tracks to query.")
+        delay = args.delay if args.delay is not None else (0.25 if src == "deezer" else 1.3)
+        for i, t in enumerate(todo, 1):
+            k = f"{t['name']}|{t['artist']}"
+            if src == "deezer":
+                res = deezer_lookup(t["name"], t["artist"])
+            else:
+                res = getsongbpm_lookup(args.key, t["name"], t["artist"], delay)
+            cache.setdefault(k, {})[src] = res
+            if i % 25 == 0 or i == len(todo):
+                with open(args.cache, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, ensure_ascii=False)
+                print(f"  {i}/{len(todo)}")
+            time.sleep(delay)
 
     found = 0
     with open(args.output, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["Nom", "Artiste", "Album", "Durée", "BPM", "Titre trouvé", "Artiste trouvé"])
+        w.writerow(["Nom", "Artiste", "Album", "Durée", "BPM", "Titre trouvé", "Artiste trouvé", "Source"])
         for t in tracks:
-            r = cache.get(f"{t['name']}|{t['artist']}")
+            r = resolved(cache.get(f"{t['name']}|{t['artist']}"))
             if r:
                 found += 1
             w.writerow([t["name"], t["artist"], t["album"], t["duration"],
                         f"{r['tempo']:.0f}" if r else "", r["matched_title"] if r else "",
-                        r["matched_artist"] if r else ""])
+                        r["matched_artist"] if r else "", r["source"] if r else ""])
     print(f"Tempo found for {found}/{len(tracks)} tracks -> {args.output}")
 
 
@@ -186,14 +263,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pl = sub.add_parser("lookup", help="look up the tempo of every track via GetSongBPM")
+    pl = sub.add_parser("lookup", help="look up the tempo of every track")
     pl.add_argument("input", help="iPhone Shortcut export (Name;Artist;Album;Duration)")
+    pl.add_argument("--source", choices=["deezer", "getsongbpm", "both"], default="deezer",
+                    help="deezer (no key), getsongbpm (key required) or both (Deezer, then GetSongBPM for misses)")
     pl.add_argument("--key", default=os.environ.get("GETSONGBPM_KEY"),
-                    help="API key (default: GETSONGBPM_KEY env variable)")
+                    help="GetSongBPM API key (default: GETSONGBPM_KEY env variable)")
     pl.add_argument("--output", default="bibliotheque_bpm.csv")
     pl.add_argument("--cache", default="bpm_cache.json")
-    pl.add_argument("--delay", type=float, default=1.3,
-                    help="pause between requests in seconds (API limit: 3000/hour)")
+    pl.add_argument("--delay", type=float, default=None,
+                    help="pause between tracks in seconds (default: 0.25 Deezer, 1.3 GetSongBPM)")
 
     pf = sub.add_parser("filter", help="keep tracks within a cadence range")
     pf.add_argument("input", help="bibliotheque_bpm.csv")
@@ -204,8 +283,6 @@ def main():
 
     args = p.parse_args()
     if args.cmd == "lookup":
-        if not args.key:
-            sys.exit("Missing API key (--key or GETSONGBPM_KEY environment variable).")
         cmd_lookup(args)
     else:
         cmd_filter(args)
