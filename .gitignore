@@ -1,6 +1,8 @@
 # Personal data and secrets — never commit
 *.csv
 bpm_cache.json
+bpm_db.json
+*.json.tmp
 .env
 .env.*
 !.env.example

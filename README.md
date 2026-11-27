@@ -21,7 +21,7 @@ Once `bibliotheque_bpm.csv` exists, you can re-filter on any other cadence range
 ## Usage
 
 ```bash
-# 1. Look up tempos with Deezer — no key needed (resumable thanks to bpm_cache.json)
+# 1. Look up tempos with Deezer — no key needed
 python3 bpm_filter.py lookup bibliotheque.csv
 
 # Optional: complete the tracks Deezer has no tempo for with GetSongBPM
@@ -29,12 +29,16 @@ python3 bpm_filter.py lookup bibliotheque.csv
 export GETSONGBPM_KEY=your_key        # or: cp .env.example .env and source it
 python3 bpm_filter.py lookup bibliotheque.csv --source both
 
-# 2. Keep tracks for a 165–175 steps/min cadence
-python3 bpm_filter.py filter bibliotheque_bpm.csv --min 165 --max 175
+# 2. Keep tracks for a 165–175 steps/min cadence (reads bpm_db.json, no API call)
+python3 bpm_filter.py filter --min 165 --max 175
 
-# Without half-tempo tracks
-python3 bpm_filter.py filter bibliotheque_bpm.csv --min 165 --max 175 --no-half
+# Only tracks still in the current library, without half-tempo tracks
+python3 bpm_filter.py filter --min 165 --max 175 --library bibliotheque.csv --no-half
 ```
+
+### Tempo database (`bpm_db.json`)
+
+Every result is stored in `bpm_db.json`, including "no tempo found" per source. On the next run with a fresh library export, only **new tracks** (and tracks no source has been asked about yet) are queried, so an update takes seconds instead of an hour. `--retry-missing` asks the sources again for the tracks that had no tempo. Keep this file somewhere safe between runs (it is git-ignored).
 
 Rate limits are respected automatically: Deezer allows about 50 requests per 5 s (the script pauses and retries on quota errors); GetSongBPM allows 3000 requests/hour (1.3 s between tracks by default, see `--delay`).
 
