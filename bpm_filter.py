@@ -2,23 +2,27 @@
 """
 Filter an Apple Music library by tempo (BPM) to build a running playlist.
 
-Two modes:
-  lookup : find the tempo of every track of the iPhone export (Deezer public
-           API by default, optionally GetSongBPM) and write
-           bibliotheque_bpm.csv (whole library + tempo).
-  filter : filter the tempo database on a cadence range (steps per minute)
-           and write reserve.csv (tracks to import into the playlist).
+Files (all kept together, e.g. in an iCloud Drive folder):
+  library.csv  : iPhone Shortcut export, Name;Artist;Album;Duration
+  bpm_db.json  : tempo database, reused across runs
+  playlist.csv : Name;Artist of the tracks matching the cadence range
 
-All results are kept in a JSON database (bpm_db.json): later runs only query
-tracks that are new or still have no tempo, and filtering never calls an API.
+Commands:
+  update : lookup + filter in one go (the usual command)
+  lookup : find the tempo of new tracks (Deezer public API by default,
+           optionally GetSongBPM) and store it in bpm_db.json
+  filter : write playlist.csv for a cadence range (steps per minute),
+           without calling any API
 
+Later runs only query tracks that are new or still have no tempo.
 The GetSongBPM key is never hardcoded: pass it with --key or the
 GETSONGBPM_KEY environment variable. Deezer needs no key.
 
 Examples:
-  python3 bpm_filter.py lookup bibliotheque.csv                      # Deezer
-  GETSONGBPM_KEY=xxxx python3 bpm_filter.py lookup bibliotheque.csv --source both
-  python3 bpm_filter.py filter --min 165 --max 175 --library bibliotheque.csv
+  python3 bpm_filter.py update                          # 165-175 SPM, Deezer
+  python3 bpm_filter.py update --min 170 --max 180 --no-half
+  GETSONGBPM_KEY=xxxx python3 bpm_filter.py update --source both
+  python3 bpm_filter.py filter --min 160 --max 170 --library library.csv
 
 Tempo data: Deezer (https://www.deezer.com) and GetSongBPM (https://getsongbpm.com).
 """
@@ -261,34 +265,27 @@ def cmd_lookup(args):
             time.sleep(delay)
     save_db(db, args.db)
 
-    found = 0
-    with open(args.output, "w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f, delimiter=";")
-        w.writerow(["Nom", "Artiste", "Album", "Durée", "BPM", "Titre trouvé", "Artiste trouvé", "Source"])
-        for t in tracks:
-            r = resolved(entries[track_key(t["name"], t["artist"])])
-            if r:
-                found += 1
-            w.writerow([t["name"], t["artist"], t["album"], t["duration"],
-                        f"{r['tempo']:.0f}" if r else "", r["matched_title"] if r else "",
-                        r["matched_artist"] if r else "", r["source"] if r else ""])
-    print(f"Tempo known for {found}/{len(tracks)} tracks (DB: {args.db}) -> {args.output}")
+    found = sum(1 for t in tracks if resolved(entries[track_key(t["name"], t["artist"])]))
+    print(f"Tempo known for {found}/{len(tracks)} tracks -> {args.db}")
+
+    if args.csv:  # optional human-readable view of the export with tempos
+        with open(args.csv, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["Name", "Artist", "Album", "Duration", "BPM", "Matched title", "Matched artist", "Source"])
+            for t in tracks:
+                r = resolved(entries[track_key(t["name"], t["artist"])])
+                w.writerow([t["name"], t["artist"], t["album"], t["duration"],
+                            f"{r['tempo']:.0f}" if r else "", r["matched_title"] if r else "",
+                            r["matched_artist"] if r else "", r["source"] if r else ""])
+        print(f"CSV view -> {args.csv}")
 
 
 def iter_tempos(path):
-    """Yield (name, artist, bpm) from the JSON DB or from a bibliotheque_bpm.csv."""
-    if path.endswith(".json"):
-        for e in load_db(path)["tracks"].values():
-            r = resolved(e)
-            if r and e.get("name"):
-                yield e["name"], e["artist"], r["tempo"]
-    else:
-        with open(path, encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f, delimiter=";"):
-                try:
-                    yield row["Nom"], row["Artiste"], float(row["BPM"])
-                except (ValueError, KeyError, TypeError):
-                    continue
+    """Yield (name, artist, bpm) from the JSON DB."""
+    for e in load_db(path)["tracks"].values():
+        r = resolved(e)
+        if r and e.get("name"):
+            yield e["name"], e["artist"], r["tempo"]
 
 
 def cmd_filter(args):
@@ -297,7 +294,7 @@ def cmd_filter(args):
     if args.library:  # keep only tracks still present in the current library export
         in_library = {track_key(t["name"], t["artist"]) for t in read_export(args.library)}
     kept = []
-    for name, artist, bpm in iter_tempos(args.input):
+    for name, artist, bpm in iter_tempos(args.db):
         if in_library is not None and track_key(name, artist) not in in_library:
             continue
         in_range = lo <= bpm <= hi
@@ -315,37 +312,58 @@ def cmd_filter(args):
         print(f"  {bpm:5.0f} {tag:2} {artist} - {name}")
 
 
+def add_db_arg(parser):
+    parser.add_argument("--db", "--cache", dest="db", default="bpm_db.json",
+                        help="tempo database, reused across runs (default: bpm_db.json)")
+
+
+def add_lookup_args(parser):
+    parser.add_argument("input", nargs="?", default="library.csv",
+                        help="iPhone Shortcut export Name;Artist;Album;Duration (default: library.csv)")
+    parser.add_argument("--source", choices=["deezer", "getsongbpm", "both"], default="deezer",
+                        help="deezer (no key), getsongbpm (key required) or both (Deezer, then GetSongBPM for misses)")
+    parser.add_argument("--key", default=os.environ.get("GETSONGBPM_KEY"),
+                        help="GetSongBPM API key (default: GETSONGBPM_KEY env variable)")
+    parser.add_argument("--retry-missing", action="store_true",
+                        help="query again the tracks a source previously had no tempo for")
+    parser.add_argument("--csv", help="also write a CSV view of the export with tempos")
+    parser.add_argument("--delay", type=float, default=None,
+                        help="pause between tracks in seconds (default: 0.25 Deezer, 1.3 GetSongBPM)")
+
+
+def add_filter_args(parser):
+    parser.add_argument("--min", type=float, default=165, help="min steps per minute (default: 165)")
+    parser.add_argument("--max", type=float, default=175, help="max steps per minute (default: 175)")
+    parser.add_argument("--no-half", action="store_true", help="exclude half-tempo tracks")
+    parser.add_argument("--output", default="playlist.csv", help="playlist file (default: playlist.csv)")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pl = sub.add_parser("lookup", help="look up the tempo of every track")
-    pl.add_argument("input", help="iPhone Shortcut export (Name;Artist;Album;Duration)")
-    pl.add_argument("--source", choices=["deezer", "getsongbpm", "both"], default="deezer",
-                    help="deezer (no key), getsongbpm (key required) or both (Deezer, then GetSongBPM for misses)")
-    pl.add_argument("--key", default=os.environ.get("GETSONGBPM_KEY"),
-                    help="GetSongBPM API key (default: GETSONGBPM_KEY env variable)")
-    pl.add_argument("--db", "--cache", dest="db", default="bpm_db.json",
-                    help="tempo database, reused across runs (default: bpm_db.json)")
-    pl.add_argument("--retry-missing", action="store_true",
-                    help="query again the tracks a source previously had no tempo for")
-    pl.add_argument("--output", default="bibliotheque_bpm.csv", help="CSV view of the export with tempos")
-    pl.add_argument("--delay", type=float, default=None,
-                    help="pause between tracks in seconds (default: 0.25 Deezer, 1.3 GetSongBPM)")
+    pu = sub.add_parser("update", help="lookup + filter in one go (usual command)")
+    add_lookup_args(pu)
+    add_db_arg(pu)
+    add_filter_args(pu)
 
-    pf = sub.add_parser("filter", help="keep tracks within a cadence range")
-    pf.add_argument("input", nargs="?", default="bpm_db.json",
-                    help="tempo database (bpm_db.json, default) or bibliotheque_bpm.csv")
-    pf.add_argument("--library", help="current library export: keep only tracks still in it")
-    pf.add_argument("--min", type=float, required=True, help="min steps per minute")
-    pf.add_argument("--max", type=float, required=True, help="max steps per minute")
-    pf.add_argument("--no-half", action="store_true", help="exclude half-tempo tracks")
-    pf.add_argument("--output", default="reserve.csv")
+    pl = sub.add_parser("lookup", help="update the tempo database from a library export")
+    add_lookup_args(pl)
+    add_db_arg(pl)
+
+    pf = sub.add_parser("filter", help="write the playlist for a cadence range from the database")
+    add_db_arg(pf)
+    pf.add_argument("--library", help="library export: keep only tracks still in it")
+    add_filter_args(pf)
 
     args = p.parse_args()
     if args.cmd == "lookup":
         cmd_lookup(args)
+    elif args.cmd == "filter":
+        cmd_filter(args)
     else:
+        cmd_lookup(args)
+        args.library = args.input  # playlist limited to tracks of the current export
         cmd_filter(args)
 
 

@@ -6,12 +6,19 @@ Tempo data provided by [Deezer](https://www.deezer.com) and [GetSongBPM](https:/
 
 ## How it works
 
-1. **Export** your Apple Music library from the iPhone with a Shortcut (`Name;Artist;Album;Duration`, one track per line).
-2. **Look up** the tempo of every track with the Deezer public API (no key), optionally completed by the GetSongBPM API → `bibliotheque_bpm.csv`.
-3. **Filter** on a cadence range (e.g. 165–175 SPM). Half-tempo tracks (e.g. 82–88 BPM, one step per beat at double time) are included by default → `reserve.csv`.
-4. **Import** `reserve.csv` into an Apple Music playlist with a second Shortcut (or a service such as TuneMyMusic).
+Three files, kept together (e.g. in an iCloud Drive folder *Running BPM*):
 
-Once `bibliotheque_bpm.csv` exists, you can re-filter on any other cadence range without calling the API again.
+| File | Content |
+|---|---|
+| `library.csv` | Your Apple Music library, exported from the iPhone with a Shortcut (`Name;Artist;Album;Duration`) |
+| `bpm_db.json` | Tempo database, reused across runs |
+| `playlist.csv` | `Name;Artist` of the tracks matching your cadence range, imported back with a Shortcut |
+
+1. **Export** the library from the iPhone → `library.csv`.
+2. **Update**: the script looks up the tempo of the tracks not yet in `bpm_db.json` (Deezer public API, optionally GetSongBPM) and writes `playlist.csv` for the cadence range. Half-tempo tracks (e.g. 82–88 BPM for 165–175 SPM, one step per beat at double time) are included by default.
+3. **Import** `playlist.csv` into an Apple Music playlist with a second Shortcut.
+
+Only new tracks (or tracks no source has been asked about yet) are queried, so after the first run an update takes seconds. Changing the cadence range never calls an API.
 
 ## Requirements
 
@@ -20,42 +27,47 @@ Once `bibliotheque_bpm.csv` exists, you can re-filter on any other cadence range
 
 ## Usage
 
-```bash
-# 1. Look up tempos with Deezer — no key needed
-python3 bpm_filter.py lookup bibliotheque.csv
+Run from the folder containing `library.csv` and `bpm_db.json`:
 
-# Optional: complete the tracks Deezer has no tempo for with GetSongBPM
+```bash
+# Usual command: update the database and write playlist.csv for 165–175 SPM
+python3 bpm_filter.py update
+
+# Another cadence range, without half-tempo tracks
+python3 bpm_filter.py update --min 170 --max 180 --no-half
+
+# Also ask GetSongBPM for the tracks Deezer has no tempo for
 # (API key from the environment — never hardcode it)
 export GETSONGBPM_KEY=your_key        # or: cp .env.example .env and source it
-python3 bpm_filter.py lookup bibliotheque.csv --source both
+python3 bpm_filter.py update --source both
 
-# 2. Keep tracks for a 165–175 steps/min cadence (reads bpm_db.json, no API call)
-python3 bpm_filter.py filter --min 165 --max 175
-
-# Only tracks still in the current library, without half-tempo tracks
-python3 bpm_filter.py filter --min 165 --max 175 --library bibliotheque.csv --no-half
+# Ask the sources again for tracks that had no tempo
+python3 bpm_filter.py update --retry-missing
 ```
 
-### Tempo database (`bpm_db.json`)
-
-Every result is stored in `bpm_db.json`, including "no tempo found" per source. On the next run with a fresh library export, only **new tracks** (and tracks no source has been asked about yet) are queried, so an update takes seconds instead of an hour. `--retry-missing` asks the sources again for the tracks that had no tempo. Keep this file somewhere safe between runs (it is git-ignored).
+Lower-level commands: `lookup` (database only, `--csv view.csv` for a readable view) and `filter` (playlist only, `--library library.csv` to keep only tracks still in the library). See `python3 bpm_filter.py <command> --help`.
 
 Rate limits are respected automatically: Deezer allows about 50 requests per 5 s (the script pauses and retries on quota errors); GetSongBPM allows 3000 requests/hour (1.3 s between tracks by default, see `--delay`).
 
 ## iOS Shortcuts
 
-### Export the library → `bibliotheque.csv`
-1. **Find Music** (optional Genre filter, no limit)
-2. **Repeat with Each** → **Text**: `[Name];[Artist];[Album];[Duration]` (properties of *Repeat Item*)
-3. **Combine Text** with *New Lines*
-4. **Save File** → iCloud Drive, `bibliotheque.csv`
+Create the folder **iCloud Drive › Running BPM** first.
 
-### Import `reserve.csv` into a playlist
-Create an empty playlist (e.g. *Réserve Course*) first, then:
-1. **Get File** `reserve.csv` → **Split Text** by *New Lines*
-2. **Repeat with Each** → **Split Text** by `;` → **Get Item from List** 1 (name) and 2 (artist)
-3. **Find Music** where *Name is* [name] and *Artist contains* [artist], limit 1
-4. **Add to Playlist**
+### Export the library → `library.csv`
+1. **Find Music** (optional *Genre* filter, no limit)
+2. **Repeat with Each** → **Text**: `[Title];[Artist];[Album];[Duration]` (properties of *Repeat Item*)
+3. **Combine Text** (*Repeat Results*) with *New Lines*
+4. **Set Name** of *Combined Text* to `library.csv`
+5. **Save File**: *Ask Where to Save* off, subpath `Running BPM/`, *Overwrite If File Exists* on
+
+### Import `playlist.csv` into a playlist
+Create (or empty) a playlist such as *Running* in the Music app first, then:
+1. **Get File** from folder *Shortcuts › Running BPM*, path `playlist.csv` (or *Show Document Picker*)
+2. **Get Text from Input** → **Split Text** by *New Lines*
+3. **Repeat with Each** → **Split Text** (*Repeat Item*) by custom `;`
+4. **Get Item from List**: *First Item* → **Set Variable** `Title`; *Item At Index 2* → **Set Variable** `Artist`
+5. **Find Music** where *Title is* `Title` and *Artist contains* `Artist`, limit 1
+6. **Add to Playlist**
 
 ## Limitations
 
@@ -63,4 +75,4 @@ Tempos come from databases, not from audio analysis: some tracks won't be found 
 
 ## Privacy
 
-Your library exports, results (`*.csv`), cache and `.env` are git-ignored. No API key or personal data is stored in this repository.
+Your library export, playlist (`*.csv`), tempo database (`bpm_db.json`) and `.env` are git-ignored. No API key or personal data is stored in this repository.
